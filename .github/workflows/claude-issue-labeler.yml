@@ -1,0 +1,81 @@
+name: Claude Issue Labeler
+
+on:
+  issues:
+    types: [opened, edited]
+
+jobs:
+  analyze-and-label:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Analyze issue with Claude
+        id: analyze
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            Analiza este issue del repositorio Tetris y categorízalo.
+
+            **Título:** ${{ github.event.issue.title }}
+            **Cuerpo:** ${{ github.event.issue.body }}
+
+            Clasifica el issue en UNO O MÁS de estas categorías:
+            - **bug**: reporte de error, comportamiento incorrecto, crash
+            - **enhancement**: nueva característica, mejora de funcionalidad
+            - **documentation**: mejoras del README, comentarios, claridad de código
+            - **help-wanted**: pregunta del usuario, solicitud de ayuda
+
+            Responde SOLO en este formato JSON (sin markdown, sin comillas adicionales):
+            {
+              "labels": ["label1", "label2"],
+              "analysis": "Breve diagnóstico del problema (1-2 oraciones)"
+            }
+
+      - name: Extract and apply labels
+        if: success()
+        env:
+          ANALYSIS_OUTPUT: ${{ steps.analyze.outputs.stdout }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Extract JSON from output
+          JSON_OUTPUT=$(echo "$ANALYSIS_OUTPUT" | grep -oP '\{[^}]*"labels"[^}]*\}' | tail -1)
+
+          if [ -z "$JSON_OUTPUT" ]; then
+            echo "No valid JSON found in output. Output was:"
+            echo "$ANALYSIS_OUTPUT"
+            exit 0
+          fi
+
+          # Parse labels
+          LABELS=$(echo "$JSON_OUTPUT" | grep -oP '"labels":\s*\[\K[^\]]*' | sed 's/"//g' | tr -d ' ')
+          ANALYSIS=$(echo "$JSON_OUTPUT" | grep -oP '"analysis":\s*"\K[^"]*')
+
+          if [ -n "$LABELS" ]; then
+            # Remove existing labels (bug, enhancement, documentation, help-wanted)
+            gh issue edit $ISSUE_NUMBER --remove-label "bug" --remove-label "enhancement" --remove-label "documentation" --remove-label "help-wanted" 2>/dev/null || true
+
+            # Add new labels
+            IFS=',' read -ra LABEL_ARRAY <<< "$LABELS"
+            for label in "${LABEL_ARRAY[@]}"; do
+              label=$(echo "$label" | xargs)  # trim whitespace
+              if [ -n "$label" ]; then
+                gh issue edit $ISSUE_NUMBER --add-label "$label"
+              fi
+            done
+
+            echo "✅ Labels applied: $LABELS"
+            echo "📋 Analysis: $ANALYSIS"
+          else
+            echo "⚠️ No labels extracted from Claude's response"
+          fi
