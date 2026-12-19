@@ -41,6 +41,11 @@ jobs:
               "analysis": "Breve diagnóstico del problema (1-2 oraciones)"
             }
 
+      - name: Setup Python for JSON parsing
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
       - name: Extract and apply labels
         if: success()
         env:
@@ -48,34 +53,61 @@ jobs:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Extract JSON from output
-          JSON_OUTPUT=$(echo "$ANALYSIS_OUTPUT" | grep -oP '\{[^}]*"labels"[^}]*\}' | tail -1)
+          python3 << 'PYTHON_SCRIPT'
+          import json
+          import re
+          import subprocess
+          import os
 
-          if [ -z "$JSON_OUTPUT" ]; then
-            echo "No valid JSON found in output. Output was:"
-            echo "$ANALYSIS_OUTPUT"
-            exit 0
-          fi
+          output = os.environ.get('ANALYSIS_OUTPUT', '')
+          issue_number = os.environ.get('ISSUE_NUMBER', '')
 
-          # Parse labels
-          LABELS=$(echo "$JSON_OUTPUT" | grep -oP '"labels":\s*\[\K[^\]]*' | sed 's/"//g' | tr -d ' ')
-          ANALYSIS=$(echo "$JSON_OUTPUT" | grep -oP '"analysis":\s*"\K[^"]*')
+          # Try to find JSON in the output
+          json_matches = re.findall(r'\{[^{}]*"labels"[^{}]*\}', output, re.DOTALL)
 
-          if [ -n "$LABELS" ]; then
-            # Remove existing labels (bug, enhancement, documentation, help-wanted)
-            gh issue edit $ISSUE_NUMBER --remove-label "bug" --remove-label "enhancement" --remove-label "documentation" --remove-label "help-wanted" 2>/dev/null || true
+          if not json_matches:
+            print("⚠️ No valid JSON found in Claude's response")
+            print("Output was:")
+            print(output)
+            exit(0)
 
-            # Add new labels
-            IFS=',' read -ra LABEL_ARRAY <<< "$LABELS"
-            for label in "${LABEL_ARRAY[@]}"; do
-              label=$(echo "$label" | xargs)  # trim whitespace
-              if [ -n "$label" ]; then
-                gh issue edit $ISSUE_NUMBER --add-label "$label"
-              fi
-            done
+          # Parse the last JSON match (most likely to be the actual response)
+          try:
+            data = json.loads(json_matches[-1])
+          except json.JSONDecodeError as e:
+            print(f"⚠️ Failed to parse JSON: {e}")
+            print("Raw JSON attempt:")
+            print(json_matches[-1])
+            exit(0)
 
-            echo "✅ Labels applied: $LABELS"
-            echo "📋 Analysis: $ANALYSIS"
-          else
-            echo "⚠️ No labels extracted from Claude's response"
-          fi
+          labels = data.get('labels', [])
+          analysis = data.get('analysis', 'No analysis provided')
+
+          if not labels:
+            print("⚠️ No labels found in Claude's response")
+            exit(0)
+
+          # Remove old labels
+          old_labels = ['bug', 'enhancement', 'documentation', 'help-wanted']
+          for old_label in old_labels:
+            subprocess.run(
+              ['gh', 'issue', 'edit', issue_number, '--remove-label', old_label],
+              capture_output=True
+            )
+
+          # Add new labels
+          for label in labels:
+            label = label.strip()
+            if label:
+              result = subprocess.run(
+                ['gh', 'issue', 'edit', issue_number, '--add-label', label],
+                capture_output=True,
+                text=True
+              )
+              if result.returncode != 0:
+                print(f"❌ Failed to add label '{label}': {result.stderr}")
+              else:
+                print(f"✅ Added label: {label}")
+
+          print(f"\n📋 Analysis:\n{analysis}")
+          PYTHON_SCRIPT
